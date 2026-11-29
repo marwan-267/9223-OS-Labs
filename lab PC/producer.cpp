@@ -1,11 +1,14 @@
-#include <unistd.h>
+#include <cerrno>
+#include <cctype>
+#include <csignal>
+#include <ctime>
 #include <iostream>
 #include <string>
 #include <semaphore.h>
-#include <fcntl.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <csignal>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
@@ -33,10 +36,16 @@ void print_timestamp()
     localtime_r(&ts.tv_sec, &t);
 
     char buffer[100];
-    strftime(buffer, sizeof(buffer), "%m-%d-%Y %H:%M:%S", &t);
+    strftime(buffer, sizeof(buffer), "%m/%d/%Y %H:%M:%S", &t);
 
     long milliseconds = ts.tv_nsec / 1000000;
-    fprintf(stderr, "[%s.%03ld] ", buffer, milliseconds);
+    fprintf(stderr, "%s.%03ld ", buffer, milliseconds);
+}
+
+volatile sig_atomic_t stop_flag = 0;
+void handle_sigint(int) 
+{
+    stop_flag = 1;
 }
 
 int main(int argc , char *argv[]) 
@@ -90,9 +99,9 @@ int main(int argc , char *argv[])
     header *hdr = (header *)shm_ptr;
     entry *entries = (entry *)((char *)shm_ptr + sizeof(header));
 
-    printf("commudity: %s\n", commudity);
-    printf("Shared memory created with name: %s\n", shm_name);
-    printf("mappped %zu bytes of shared memory\n", shm_size);
+    // printf("commudity: %s\n", commudity);
+    // printf("Shared memory created with name: %s\n", shm_name);
+    // printf("mappped %zu bytes of shared memory\n", shm_size);
 
 
     const char *mutex_name = "/pc_mutex";
@@ -113,22 +122,33 @@ int main(int argc , char *argv[])
     std::mt19937 gen(rd());
     std::normal_distribution<double> dist(mean, stddev); 
 
-    while (true) 
+    struct sigaction sa;
+    sa.sa_handler = handle_sigint;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    while (!stop_flag) 
     {
         double price = dist(gen);
 
         print_timestamp();//1
-        fprintf(stderr, "Producer: waiting to produce %s %.2f\n", commudity, price);
+        fprintf(stderr, "%s: generating a new value %.2f\n",commudity, price);
 
-        sem_wait(empty);
+        if(sem_wait(empty) == -1)  break;
 
         print_timestamp();//2
-        fprintf(stderr, "Producer: waiting to produce %s %.2f\n", commudity, price);
+        fprintf(stderr, "%s: trying to get mutex on shared buffer\n",commudity);
 
-        sem_wait(mutex);
+        if(sem_wait(mutex) == -1) 
+        {
+            sem_post(empty); 
+            break;
+        }
 
         print_timestamp();//3
-        fprintf(stderr, "Producer: waiting to produce %s %.2f\n", commudity, price);
+        fprintf(stderr, "%s: placing %.2f on shared buffer\n",commudity, price);
 
         strcpy(entries[hdr->in].name, commudity);
         entries[hdr->in].price = price;
@@ -136,17 +156,19 @@ int main(int argc , char *argv[])
 
         // printf("Producer: %s %.2f\n", commudity, price);
         // fflush(stdout);
-        print_timestamp();
-        fprintf(stderr, "Producer: %s %.2f\n", commudity, price);
 
         sem_post(mutex); 
         sem_post(full); 
 
         print_timestamp();//2
-        fprintf(stderr, "Producer: waiting to produce %s %.2f\n", commudity, price);
+        fprintf(stderr, "%s: sleeping for %ld ms\n",commudity, sleep_ms);
         
         usleep(sleep_ms * 1000);
 
     }
+    sem_close(mutex);
+    sem_close(empty);
+    sem_close(full);
+    munmap(shm_ptr, shm_size);
     return 0;
 }
